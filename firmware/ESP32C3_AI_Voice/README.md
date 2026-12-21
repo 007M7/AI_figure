@@ -1,76 +1,54 @@
-# AI Figure 固件 · ESP-IDF 6.1.0
+# AI Figure 固件 · ESP-IDF 6.1.0（`0.5.21` 冻结候选 RC）
 
-当前交接版本 **0.5.17-handoff**。V1 为 ESP32-C3-MINI-1-H4X；主库 V2 为 ESP32-C3-WROOM-02-N4，沿用相同 GPIO。硬件以 `../../hardware/DESIGN_CONSTRAINTS.md` 和对应版本原理图为准。历史实板证据来自 V1，V2 尚需独立验收。入口为 `main.cpp / app_main()`。WiFi、BLE 配网、NVS、TLS-PSK、GPIO、ADC 和 I2S 均使用原生 ESP-IDF 接口。
+当前版本 **`0.5.21`（RC，代码审阅通过，待硬件上板验收后正式冻结）**。  
+V2 主板使用 `ESP32-C3-WROOM-02-N4`（4 MB Flash，无 PSRAM），V1 为 `ESP32-C3-MINI-1-H4X`，两版沿用相同 GPIO。
 
-完整模块说明、WS/BLE 契约、测试命令、已知问题和回滚步骤见 [固件交接](../../docs/firmware-handoff-2026-11-04.md)。本 PR 不包含电脑端 ASR、LLM、TTS、手机 App 或网关实现。
+完整硬件交接说明、改动表、刷板红线与 4 项上板验收清单见 **[docs/firmware-handoff-0.5.21-rc-2026-12-21.md](../../docs/firmware-handoff-0.5.21-rc-2026-12-21.md)**；完整通信协议见 **[docs/firmware-0.5.21-protocol.md](../../docs/firmware-0.5.21-protocol.md)**；变更记录见 **[docs/firmware-0.5.21-changelog.md](../../docs/firmware-0.5.21-changelog.md)**。
 
-## 接线
+## 管脚速查
 
 | 功能 | GPIO | 说明 |
-|---|---:|---|
+| --- | ---: | --- |
 | PDM 麦克风 DATA / CLK | 0 / 6 | LMD2718T261-OA1，L/R 接 GND |
 | 功放 BCLK / WS / DIN | 4 / 5 / 7 | NS4168，16 位 Philips I2S，左右复制同一单声道 |
 | 功放 CTRL | 10 | 低电平关断，高电平选右声道 |
-| 录音键 | 3 | 外部 100 kΩ 上拉，按下接 GND |
-| LED | 8 | 低电平点亮 |
-| 电池 ADC | 1 | R14 上端接 VBAT，1 MΩ / 1 MΩ，C19 100 nF |
-| USB 检测 | 20 | VBUS_CHG → 68 kΩ → GPIO20 → 100 kΩ → GND，无内部上下拉 |
-| USB Serial-JTAG | 18 / 19 | 烧录和日志；应用不使用 UART |
+| PTT 录音键 | 3 | 外部 100 kΩ 上拉，按下接地；深睡唯一唤醒脚 |
+| 状态 LED | 8 | V2 已移除 LED；驱动保留熄灯兼容（低电平点亮） |
+| 电池 ADC | 1 | VBAT 经 1 MΩ / 1 MΩ 分压 + 100 nF |
+| USB 检测 | 20 | VBUS 经 68 kΩ / 100 kΩ 分压；不可唤醒深睡 |
+| USB Serial-JTAG | 18 / 19 | 烧录与日志；应用不使用 UART |
+| BOOT 焊盘（`TP3`） | 9 | 与 `EN`（`TP1`）配合进 ROM 下载模式 |
 
-V1 电池检测网络名为 SYS_ADC，V2 为 VBAT_ADC，采样源均为 VBAT。STAT 不接主控，固件不显示充电状态。
+## 0.5.21 关键变化
 
-## 电源策略
+- 音频格式：**16 kHz / PCM16LE / 单声道**；上行每包 **40 ms（640 样本 / 1280 B）**，服务端兼容 100 ms；下行每包 100 ms（3200 B），预缓冲 `300 ms`，环形缓冲 `512 ms`。
+- 新增 `{"t":"played","seq":N,"ms":M,"complete":true/false}` 实际播放回执（F1），并在 `hello` 声明 `caps:["played"]` 与 `buf:{"pre_ms":300,"ring_ms":512,"up_ms":40}`（F2）。
+- 播放中收到任何 `error` 立即清环停 I2S 回 `IDLE` 并发 `played(complete:false)`（F3）；全部错误码按不透明 UTF-8 处理、不重试不重连（F4）。
+- 严格拒绝过期 `seq` 的二进制帧与旧 `audio_begin`/`audio_end`（F5）。
+- 移除旧固件内置"咕噜"冒泡合成（`bubble.cpp`/`bubble.h` 已删除），思考音改由服务端音频流下发（F6）。
+- 串口日志不再打印 `asr`、`reply`、`compliance` 或 `error.msg` 文本；NVS 仅保留 `net`、`control`（F7）。
 
-- 纯电池低于 **3.6 V 持续确认 3 秒**后深睡；低电压停机后按键唤醒，需达到 **3.8 V** 或检测到 USB 才运行。
-- 检测到 USB 时允许低电池电压运行，包括只插 USB、不装电池；此时 VBAT 读数不能解释为电量。
-- 深睡只启用 **GPIO3 按键唤醒**。USB 插入和定时器均不唤醒。
-- 唤醒按键松开后进入启动流程，连接就绪后再次按住录音。按键、录音、等待回复和播放会更新活动时间；纯电池待机 **20 分钟**后再次深睡；USB 供电保持在线待机，拔 USB 后重新计算电池空闲窗口。
-- 睡前停录音、功放、WebSocket、WiFi 和 BLE，保持功放关断、LED 熄灭、麦克风时钟低电平。等待录音键松开，再启用低电平唤醒，避免循环重启。
-- GPIO1 使用 ADC1 通道 1、12 dB 衰减、eFuse 曲线校准，16 次平均后乘 2 得到 VBAT。启动时等待现有 RC 分压稳定。ADC 校准或读取失败时，纯电池运行停止；USB 下记录无效读数。
+## 构建与主机测试
 
-2026-10-26：电池采样已从离线自检P项提取到 `battery_adc.h/.cpp`，主程序 `power.cpp` 与自检共同调用。16次原始均值→校准→乘2的流程与原自检一致；64组主机对照和两份固件编译通过。`0.5.10-selftest-adc` 已实刷并联网：原自检同板读1114～1116mV，新主程序网络遥测1164～1368mV，异常仍存在，根因未确认；不以改板或新增电量计为前置。标准chat服务已恢复，设备不再使用旧echo实例。
-
-上述电压是用户确认的**试板初值**，集中在 `config.h`。当前提供电池电压与低电压保护，没有把电压直接换算成未经标定的百分比。两路 LDO 的 EN 仍接 SYS，深睡不能切断整板电源；整板待机电流需测量。
-
-## 音频和网络
-
-ESP32-C3 支持原始 PDM 接收，没有硬件 PDM→PCM 转换。I2S0 的 RX 与 TX 分开申请：RX 原始 PDM 时钟 2.048 MHz，CIC3 /64 后用 63 抽头 FIR /2 转为 16 kHz PCM；TX 在播放时使用独立 I2S 时钟。停止录音和播放时停止相应时钟。
-
-服务器协议是 16 kHz、单声道、PCM16，每 100 ms 一包，见 `../../AGENT.md` §3；播放预缓冲、打断、等待音效和重连逻辑见 `../../AGENT.md` §4、§5。麦克风增益 `MIC_GAIN_Q8=256` 是未做实板标定的初值。
-
-普通启动提供独立的 BLE 离线管理服务（包括无 Wi-Fi 凭据时），首次授权需要实体键确认，支持状态、短鸣、音量、换网和私网服务地址。旧小程序配网继续使用 `espressif/network_provisioning 1.3.1` 的原 UUID 与 Security 1 / 无 PoP，只在启动时按住键 3 秒显式进入。配网成功保存到原 NVS `net/ssid`、`net/pass` 后重启。TLS-PSK 配置仍从本地 `secrets.h` 读取。BLE 与 Wi-Fi/TLS 共存的长稳和手机实机验收尚未完成。
-
-## 构建和烧录
-
-本机 IDF：`C:\esp\v6.1\esp-idf`；工具：`C:\Espressif\tools`。CMake 和组件清单检查 SDK 版本为 6.1.0，目标为 esp32c3。
-
-项目包含中文路径，Windows 工具链会在生成链接规格文件时失败。提供的脚本将源文件复制到本机 TEMP 下的英文路径构建，成功后将产物复制到 `build-idf61/`。临时源文件包含本地 `secrets.h`，应和本地工程一样保管；不上传、不提交。脚本不烧录设备。
-
-在当前固件目录运行：
+1. 从 `secrets.h.example` 复制并填写本地 `secrets.h`（严禁提交或上传）。
+2. 确保 `TEMP`/`TMP` 为纯 ASCII 路径，执行 ESP-IDF `6.1.0` 构建：
 
 ```powershell
 .\tools\build.ps1
 ```
 
-有需要可传入 `-IdfPath`、`-ToolsPath`。保持现有 `secrets.h`；首次配置可从 `secrets.h.example` 复制并填写。
-
-确认端口和目标板后，在 `build-idf61` 中执行（将 COMx 替换为实际端口）：
+3. 主机侧回归测试（需要 `g++` 与 Python 3；`test_ble_control.py` 需传入构建生成的 `cJSON` 目录）：
 
 ```powershell
-& 'C:\Espressif\tools\python\v6.1\venv\Scripts\python.exe' -m esptool --chip esp32c3 -p COMx -b 460800 --before default-reset --after hard-reset write-flash '@flash_args'
+python tools\test_fw_0521.py
+python tools\test_session_recovery.py
+python tools\test_battery_adc.py
+python tools\test_button.py
+python tools\test_ble_control.py --cjson-dir <managed_components\espressif__cjson\cJSON>
+g++ -std=c++17 -Wall -Wextra -Werror tests\host_tests.cpp pdm_filter.cpp -o host_tests.exe && .\host_tests.exe
 ```
 
-4 MB Flash 使用自定义双 OTA 分区，每槽 0x1E0000。NVS 从 0x9000 开始；程序不会自动擦除 NVS。
+## 烧录红线
 
-## 验证与试板
-
-本机 ESP-IDF 6.1.0 完整编译、链接、镜像生成与分区容量检查通过。纯策略 / 音频测试见 `tests/host_tests.cpp`，覆盖低电压连续确认、USB 插拔、恢复门槛、20 分钟超时、计时回绕、PDM 分块连续性、直流去除、1 kHz 通带和 10 kHz 抗混叠。测试不替代实板验收。
-
-在 Visual Studio 开发者终端中，可从当前固件目录执行：
-
-```text
-cl /nologo /std:c++17 /EHsc /O2 /utf-8 /Fe:host_tests.exe tests/host_tests.cpp pdm_filter.cpp
-host_tests.exe
-```
-
-尚待实板验证：录音声压与增益、播放打断、BLE 配网/WSS 长连接、负载压降下的低电压阈值、按键深睡唤醒与整板深睡电流。确认 USB 插入不会从深睡唤醒，纯电池 20 分钟无活动会深睡，USB 在线待机不会因空闲深睡。
+- 分区：`ota_0 @ 0x20000` 存正式固件（`0.5.21` 镜像 `1,367,424 B`），`ota_1 @ 0x200000` 存压测固件。
+- **严禁整片擦除**；**动板前必须先整片备份 4 MiB**；**严禁刷入合成凭据测试镜像**；刷写后读回校验。

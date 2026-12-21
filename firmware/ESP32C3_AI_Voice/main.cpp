@@ -20,7 +20,13 @@
 
 static void telemetry() {
   static uint32_t last = 0;
+  static unsigned idleLowSamples = 0;
   const VoiceState state = sessionState();
+  const bool audioActive = audioIsPlaying() || audioIsCapturing();
+  const bool idle = (state == VoiceState::IDLE || state == VoiceState::ERROR_STATE) && !audioActive;
+  // TLS send buffers can temporarily fragment the heap while awaiting a reply.
+  // Any new turn invalidates the previous idle observations.
+  if (!idle) idleLowSamples = 0;
   if (appMillis() - last < TELEMETRY_INTERVAL_MS ||
       state == VoiceState::RECORDING || state == VoiceState::PLAYING || audioIsPlaying()) return;
   last = appMillis();
@@ -34,7 +40,9 @@ static void telemetry() {
          (unsigned long)netWifiDisconnectCount(), (unsigned long)sessionUplinkDrops(),
          (unsigned long)wsRxAudioBytes(), (unsigned long)sessionUnderruns());
   powerLogDiagnostics();
-  if (heap.largest_free_block < HEAP_MIN_MAXALLOC) {
+  if (!idle || heap.largest_free_block >= HEAP_MIN_MAXALLOC) {
+    idleLowSamples = 0;
+  } else if (++idleLowSamples >= 4) { // Four readings, at least 30 s apart first to last.
     printf("[TLM] Low contiguous heap; restart\n");
     cueError();
     esp_restart();

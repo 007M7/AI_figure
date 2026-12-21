@@ -3,7 +3,6 @@
 #include "config.h"
 #include "secrets.h"
 #include "audio_io.h"
-#include "bubble.h"
 #include "button.h"
 #include "cue.h"
 #include "led.h"
@@ -23,17 +22,17 @@ static uint32_t s_helloAt    = 0;
 static uint32_t s_wsRetryAt  = 0;
 static uint32_t s_wsBackoff  = WS_RETRY_MIN_MS;
 
+static bool     s_seqActive  = false;   // 当前是否有未发 played 回执的活跃 seq
 static int32_t  s_seq        = -1;      // 当前回合号(AGENT.md §3.3a)
+static int32_t  s_lastSeq    = -1;      // 本次连接已接收过的最大 seq(防过期 seq 重入)
+static uint32_t s_playedWrittenSamples = 0; // 本 seq 实际经 audioWrite 写入 I2S 的样本数
 static bool     s_audioEnded = false;   // 本回合的 audio_end 到了吗
 static bool     s_playStarted = false;  // 预缓冲攒够、功放已开
 static uint32_t s_waitStart  = 0;
 
-// 服务器驱动的等待音效。onText 在 wsPoll 的回调里,不能在那里开播放
-// (audioStartPlayback 要推静音、等功放唤醒,会阻塞)—— 攒个标记,回到 doWaiting 再开。
-static bool     s_bubbleReq  = false;   // 收到 cue thinking,该开始冒泡了
-static bool     s_waitFail   = false;   // WAITING 时服务器报错:不用干等 8 s 超时
+static bool     s_waitFail   = false;   // WAITING 时服务器报错:不用干等 60 s 超时
 
-// 上行组包:攒够 100 ms 才发一帧。
+// 上行组包:攒够 40 ms 才发一帧。
 // 缓冲就是 net_ws 的上行帧 payload 区(wsAudioTxBuf):录音直接写进去,发送时原地加掩码,不再多拷一遍。
 static int16_t *s_up16   = nullptr;     // sessionBegin 里取
 static size_t   s_upFill = 0;
@@ -41,7 +40,7 @@ static uint32_t s_upDrops = 0, s_upDropStreak = 0;
 static uint32_t s_recordSamples = 0;
 static uint32_t s_underruns = 0;
 
-// WAITING(冒泡)和 PLAYING 的一帧播放暂存。两个状态互斥,共用一块。
+// PLAYING 的一帧播放暂存。
 static int16_t  s_frame[FRAME_SAMPLES];
 
 // cue 是阻塞的,不能在 wsPoll 的回调里放 —— 攒个标记,回到 sessionUpdate 再播
@@ -105,6 +104,10 @@ const char *sessionStateName() {
   }
 }
 
+// 前置声明:onText 收到 PLAYING 期间 error 时需立即停播并发 played(complete=false)
+static void stopAudioAll(bool cut = false);
+static void emitPlayed(bool complete);
+
 // ---------------------------------------------------------------- 下行控制消息
 static void onText(const char *json, size_t len) {
   ProtoMsg m;
@@ -138,7 +141,7 @@ static void onText(const char *json, size_t len) {
       memcpy(s_mobileVoice, m.id, sizeof(s_mobileVoice));
       s_cue = PendingCue::NONE;
       s_st = VoiceState::WAITING;
-      s_waitStart = appMillis(); s_bubbleReq = false; s_waitFail = false;
+      s_waitStart = appMillis(); s_waitFail = false;
       powerNoteActivity();
       labReply(m.id, "running", "");
       break;
@@ -167,6 +170,10 @@ static void onText(const char *json, size_t len) {
         return;
       }
       s_ready = true;
+      s_lastSeq = -1;
+      s_seqActive = false;
+      s_seq = -1;
+      s_playedWrittenSamples = 0;
       s_waitRelease = s_waitRelease || s_btn.isActive();
       s_btn.clearEvents();
       s_st = VoiceState::IDLE;
@@ -183,7 +190,15 @@ static void onText(const char *json, size_t len) {
                       sessionStateName(), (long)m.seq);
         break;
       }
+      if (m.seq < 0 || m.seq <= s_lastSeq) {
+        printf("[SESS] 忽略过期或非法 audio_begin seq=%ld(last=%ld)\n",
+                      (long)m.seq, (long)s_lastSeq);
+        break;
+      }
       s_seq = m.seq;
+      s_lastSeq = m.seq;
+      s_seqActive = true;
+      s_playedWrittenSamples = 0;
       ringReset();
       s_audioEnded  = false;
       s_playStarted = false;
@@ -193,7 +208,7 @@ static void onText(const char *json, size_t len) {
       break;
 
     case MsgType::AUDIO_END:
-      if (m.seq == s_seq) {
+      if (s_seqActive && m.seq == s_seq) {
         s_audioEnded = true;
         printf("[SESS] audio_end seq=%ld,ring 里还剩 %u 字节\n",
                       (long)m.seq, (unsigned)ringUsed());
@@ -202,25 +217,28 @@ static void onText(const char *json, size_t len) {
 
     case MsgType::ASR:
     case MsgType::REPLY:
-      printf("[SESS] %.*s\n", (int)len, json);   // 仅供串口调试
+      // F7: 正式版串口日志不打印识别文字或回复文本,静默忽略
       break;
 
     case MsgType::CUE:
-      // thinking = 服务器收到 turn_end 了,在识别/想/合成。只在 WAITING 时认 ——
-      // 打断时序下晚到的 cue 不该在录音或播放中间冒泡。
-      if (strcmp(m.name, "thinking") == 0) {
-        if (s_st == VoiceState::WAITING) s_bubbleReq = true;
-      } else {
-        // 必须静默忽略不认识的 cue 名,好让服务器先行加新音效
-        printf("[SESS] 不认识的 cue name=%s,忽略\n", m.name);
-      }
+      // F6 / ARCH-02: 停用固件自带"咕噜"思考音,思考音改由服务端以 PCM 音频流下发。
+      // 保留 MsgType::CUE 解析入口,所有 cue 名称记日志后静默忽略。
+      printf("[SESS] 忽略 cue name=%s\n", m.name);
       break;
 
     case MsgType::ERROR_MSG:
-      printf("[SESS] 服务器报错 code=%s: %.*s\n", m.name, (int)len, json);
-      // 还没开始播就报错(ASR 失败之类)= 这一回合不会有声音了,不用等超时
-      // A late error from an aborted turn must never switch RX to TX in a new recording.
-      if (s_st == VoiceState::WAITING) {
+      // F4 / F7: 只打印不透明错误码,绝不打印或解析 msg 文本;不自动重试、不重连。
+      printf("[SESS] 服务器报错 code=%s\n", m.name);
+      if (s_st == VoiceState::PLAYING) {
+        // F3: 播放中收到任何 error 立即清环、停 I2S、回 IDLE,再按 F1 发 complete:false。
+        // 不排 cueError(),确保硬件从收到 error 到无声不超过 100 ms。
+        stopAudioAll(true);
+        s_st = VoiceState::IDLE;
+        emitPlayed(false);
+        mobileFinish("failed", "reply_failed");
+      } else if (s_st == VoiceState::WAITING) {
+        // 还没开始播就报错(ASR/授权失败之类)= 这一回合不会有声音了,不用等超时
+        // A late error from an aborted turn must never switch RX to TX in a new recording.
         s_cue = PendingCue::ERR;
         s_waitFail = true;
       }
@@ -233,10 +251,8 @@ static void onText(const char *json, size_t len) {
 }
 
 // ---------------------------------------------------------------- 内部动作
-// cut=true:打断用,不保护尾音、不阻塞(audioCutPlayback);其余情况照常补静音收尾。
-static void stopAudioAll(bool cut = false) {
-  bubbleStop();
-  s_bubbleReq = false;
+// cut=true:打断/出错用,不保护尾音、不阻塞(audioCutPlayback);其余情况照常补静音收尾。
+static void stopAudioAll(bool cut) {
   s_waitFail  = false;
   if (audioIsCapturing()) audioStopCapture();
   if (audioIsPlaying()) {
@@ -250,6 +266,31 @@ static void stopAudioAll(bool cut = false) {
   s_playStarted = false;
 }
 
+// F1: 每个 seq 发且只发一次 {"t":"played","seq":N,"ms":M,"complete":true/false}。
+// complete=true 在 audioStopPlayback() 排空 DMA 后调用,全部写入样本均已从 I2S 播完;
+// complete=false 在 audioCutPlayback() 立即切断后调用,取 min(已写入, DMA 实际送出) 保守上报。
+static void emitPlayed(bool complete) {
+  if (!s_seqActive) return;
+  const int32_t seq = s_seq;
+  const uint32_t written = s_playedWrittenSamples;
+  s_seqActive = false;
+  s_seq = -1;
+  s_playedWrittenSamples = 0;
+
+  uint32_t samples = written;
+  if (!complete) {
+    const uint32_t clocked = audioTxClockedSamples();
+    if (clocked < samples) samples = clocked;
+  }
+  const uint32_t ms = static_cast<uint32_t>(
+      (static_cast<uint64_t>(samples) * 1000u) / SAMPLE_RATE_HZ);
+  char msg[96];
+  const size_t n = protoBuildPlayed(msg, sizeof(msg), seq, ms, complete);
+  if (n && wsIsConnected()) wsSendText(msg);
+  printf("[SESS] played seq=%ld ms=%lu complete=%s\n",
+         (long)seq, (unsigned long)ms, complete ? "true" : "false");
+}
+
 static void enterError(const char *why) {
   s_labLastState = VoiceState::ERROR_STATE;
   mobileFinish("failed", "connection_lost");
@@ -261,7 +302,9 @@ static void enterError(const char *why) {
   }
   if (s_st == VoiceState::ERROR_STATE) return;
   printf("[SESS] -> ERROR (%s)\n", why);
-  stopAudioAll();
+  stopAudioAll(true);
+  emitPlayed(false);
+  s_lastSeq = -1;
   s_waitRelease = s_waitRelease || s_btn.isActive();
   s_ready = false;
   s_st = VoiceState::ERROR_STATE;
@@ -269,6 +312,10 @@ static void enterError(const char *why) {
 }
 
 static void startRecording() {
+  if (s_seqActive) {
+    stopAudioAll(true);
+    emitPlayed(false);
+  }
   s_btn.clearEvents();                  // New gesture owns only future release events.
   s_cue = PendingCue::NONE;
   if (!wsSendText(PROTO_TURN_START)) { enterError("turn_start 发不出去"); return; }
@@ -291,7 +338,7 @@ static void bargeIn() {
   mobileFinish("failed", "physical_interrupted");
   wsSendText(PROTO_ABORT);
   stopAudioAll(true);
-  s_seq = -1;                 // 到下一个 audio_begin 之前的 binary 帧全丢
+  emitPlayed(false);          // F1: 上报被打断前实际播出的毫秒数;同时清 s_seqActive/s_seq
   printf("%s\n", "[SESS] abort(打断)");
 }
 
@@ -304,7 +351,7 @@ static bool flushUplink() {
   if (ok) { s_upDropStreak = 0; return true; }
 
   // 整帧丢弃而不是发半帧 —— WS 帧发一半会破坏帧边界。
-  // ASR 丢 100 ms 比整条链路卡死强(AGENT.md §3.4)。
+  // ASR 丢 40 ms 比整条链路卡死强(AGENT.md §3.4)。
   s_upDrops++;
   if (++s_upDropStreak >= WS_UPLINK_DROP_LIMIT) {
     printf("[SESS] 连续丢了 %u 个上行帧,链路不行了\n", (unsigned)s_upDropStreak);
@@ -316,7 +363,7 @@ static bool flushUplink() {
 // ---------------------------------------------------------------- 各状态
 static void doRecording() {
   // audioRead 阻塞 ~20 ms,这就是 RECORDING 状态的节拍器。
-  // 直接读进上行包的空位里;maxSamples 限到剩余空位,所以永远不会写过 100 ms 的包尾。
+  // 直接读进上行包的空位里;maxSamples 限到剩余空位,所以永远不会写过 40 ms 的包尾。
   const size_t captured = audioRead(s_up16 + s_upFill, NET_CHUNK_SAMPLES - s_upFill, 25);
   s_upFill += captured;
   s_recordSamples += captured;
@@ -336,12 +383,11 @@ static void doRecording() {
       printf("[SESS] short tap ignored (%lu samples)\n", (unsigned long)s_recordSamples);
       return;
     }
-    flushUplink();                                   // 把不足 100 ms 的尾巴也发掉
+    flushUplink();                                   // 把不足 40 ms 的尾巴也发掉
     audioStopCapture();
     if (!wsSendText(PROTO_TURN_END)) { enterError("turn_end 发不出去"); return; }
     s_st = VoiceState::WAITING;
     s_waitStart = appMillis();
-    s_bubbleReq = false;
     s_waitFail  = false;
     ledSet(LedMode::BLINK_FAST);
     printf("%s\n", "[SESS] turn_end —— 等服务器");
@@ -365,18 +411,6 @@ static void doWaiting() {
     s_cue = PendingCue::ERR;
     return;
   }
-
-  // ---- 等待音效----
-  if (s_bubbleReq && !bubbleActive()) {
-    s_bubbleReq = false;
-    if (audioStartPlayback()) bubbleStart();
-  }
-  if (bubbleActive()) {
-    // 和 PLAYING 一样:audioWrite 阻塞到 DMA 腾出空间(~20 ms),这就是节拍器;
-    // 两次之间 loop 照常 wsPoll,audio_begin 来了立刻能收到。
-    bubbleFill(s_frame, FRAME_SAMPLES);
-    audioWrite(s_frame, FRAME_SAMPLES, 60);
-  }
 }
 
 static void doPlaying() {
@@ -384,19 +418,6 @@ static void doPlaying() {
     // 攒够预缓冲再起播(AGENT.md §4)。回复很短、没攒够就收到 audio_end 的话,
     // 也得起播,否则会一直等一个永远不来的字节。
     const bool ready = ringUsed() >= PREBUFFER_BYTES || s_audioEnded;
-
-    // 等待音效还在响:预缓冲攒够之前**接着冒泡**,不留一段死寂;
-    // 攒够了也要等到两个气泡之间的空隙再切,否则在气泡中间硬切会"啪"一声。
-    // 功放和 I2S 一直开着,正式回复是无缝接上去的(audioStartPlayback 已在播时直接返回)。
-    if (bubbleActive()) {
-      if (ready && bubbleInGap()) {
-        bubbleStop();
-      } else {
-        bubbleFill(s_frame, FRAME_SAMPLES);
-        audioWrite(s_frame, FRAME_SAMPLES, 60);
-        return;
-      }
-    }
 
     if (ready) {
       if (!audioStartPlayback()) { enterError("播放启动失败"); return; }
@@ -406,7 +427,7 @@ static void doPlaying() {
                     (unsigned)ringUsed(),
                     (unsigned)(ringUsed() * 1000 / (SAMPLE_RATE_HZ * 2)));
     } else {
-      // 没冒泡、预缓冲也没攒够:这时没有 audioWrite 当节拍器,loop 会全速空转
+      // 预缓冲还没攒够:这时没有 audioWrite 当节拍器,loop 会全速空转
       // (PLAYING 下 loop 不 delay)。歇 1 ms,wsPoll 照样每毫秒收一次。
       appDelay(1);
     }
@@ -416,11 +437,12 @@ static void doPlaying() {
   size_t n = ringRead((uint8_t *)s_frame, sizeof(s_frame));
   if (n > 0) {
     // audioWrite 阻塞到 DMA 腾出空间,这是 PLAYING 状态的节拍器。
-    audioWrite(s_frame, n / sizeof(int16_t), 60);
+    s_playedWrittenSamples += audioWrite(s_frame, n / sizeof(int16_t), 60);
   } else if (s_audioEnded) {
     audioStopPlayback();                  // 内含补静音 -> drain -> 关功放
     wsSetAudioAccept(false);
     s_st = VoiceState::IDLE;
+    emitPlayed(true);
     printf("[SESS] 本回合结束。TX 欠载 %lu 次,ring 见底 %lu 次\n",
                   (unsigned long)audioTxUnderruns(), (unsigned long)s_underruns);
     mobileFinish("completed", "");
@@ -451,7 +473,6 @@ void sessionUpdate() {
     s_cue = PendingCue::NONE;
     if (!s_btn.isActive() && !audioIsCapturing() && !audioIsPlaying() &&
         (s_st == VoiceState::IDLE || s_st == VoiceState::ERROR_STATE)) {
-      bubbleStop();
       if      (c == PendingCue::LINK_UP)   cueLinkUp();
       else if (c == PendingCue::LINK_DOWN) cueLinkDown();
       else                                 cueError();
@@ -479,7 +500,7 @@ void sessionUpdate() {
 
     if ((int32_t)(appMillis() - s_wsRetryAt) >= 0) {
       if (wsConnect()) {
-        char hello[256];
+        char hello[WS_TEXT_MAX];
         size_t n = protoBuildHello(hello, sizeof(hello), DEVICE_ID, FW_VERSION);
         if (n) {
           const int extra = snprintf(hello + n - 1, sizeof(hello) - n + 1,
@@ -526,7 +547,7 @@ void sessionUpdate() {
     if(s_btn.isActive()||s_st==VoiceState::RECORDING||audioIsCapturing()) labFinish(s_interruptPending,"rejected","device_busy");
     else {
       const bool sent=wsSendText(PROTO_ABORT);
-      stopAudioAll(true); s_cue=PendingCue::NONE;
+      stopAudioAll(true); emitPlayed(false); s_cue=PendingCue::NONE;
       mobileFinish("failed","mobile_interrupted"); s_st=VoiceState::IDLE;
       powerNoteActivity();
       labFinish(s_interruptPending,sent?"completed":"failed",sent?"":"connection_lost");

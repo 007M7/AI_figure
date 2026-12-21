@@ -42,7 +42,7 @@ static uint32_t s_lastPong     = 0;
 // (短帧 6 字节头从 +2 起,长帧 8 字节头从 +0 起)—— 于是 payload 的位置是固定的,
 // 录音可以直接写进音频缓冲的 payload 区(wsAudioTxBuf),发送时原地加掩码,不用再拷一遍。
 //
-// 音频和控制/文本帧**必须分两块**:录音攒包的 100 ms 里随时可能要回 pong、发 ping,
+// 音频和控制/文本帧**必须分两块**:录音攒包的 40 ms 里随时可能要回 pong、发 ping,
 // 共用一块的话会把攒了一半的音频覆盖掉。
 #define WS_HDR_MAX  8                                   // 2 + 扩展长度 2 + 掩码 4
 static int16_t s_txAudio[(WS_HDR_MAX + NET_CHUNK_BYTES) / 2];   // int16_t:payload 区当 PCM 用

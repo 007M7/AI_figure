@@ -10,7 +10,10 @@
 static i2s_chan_handle_t s_tx = nullptr, s_rx = nullptr;
 static bool s_ready = false, s_capturing = false;
 static std::atomic<bool> s_playing{false};
+static std::atomic<bool> s_txActive{false};
 static std::atomic<uint32_t> s_txUnderruns{0};
+static std::atomic<uint32_t> s_txDmaSentFrames{0};
+static std::atomic<uint32_t> s_txDmaOvfFrames{0};
 static uint16_t s_outGain = OUTPUT_GAIN_DEFAULT;
 static PdmFilter s_filter;
 static uint16_t s_raw[FRAME_SAMPLES * MIC_PDM_WORDS_PER_PCM];
@@ -21,7 +24,20 @@ static constexpr unsigned kDrainFrames =
     (DMA_DESC_NUM * DMA_FRAME_NUM + FRAME_SAMPLES - 1) / FRAME_SAMPLES;
 
 static void ampSet(bool on) { gpio_set_level(static_cast<gpio_num_t>(PIN_AMP_SD), on); }
-static bool onTxOverflow(i2s_chan_handle_t, i2s_event_data_t *, void *) {
+static bool onTxSent(i2s_chan_handle_t, i2s_event_data_t *evt, void *) {
+  if (s_txActive.load(std::memory_order_relaxed) && evt) {
+    s_txDmaSentFrames.fetch_add(
+        static_cast<uint32_t>(evt->size / (2 * sizeof(int16_t))),
+        std::memory_order_relaxed);
+  }
+  return false;
+}
+static bool onTxOverflow(i2s_chan_handle_t, i2s_event_data_t *evt, void *) {
+  if (s_txActive.load(std::memory_order_relaxed) && evt) {
+    s_txDmaOvfFrames.fetch_add(
+        static_cast<uint32_t>(evt->size / (2 * sizeof(int16_t))),
+        std::memory_order_relaxed);
+  }
   if (s_playing.load(std::memory_order_relaxed))
     s_txUnderruns.fetch_add(1, std::memory_order_relaxed);
   return false;
@@ -53,6 +69,7 @@ bool audioBegin() {
   tx.gpio_cfg.din = I2S_GPIO_UNUSED;
   if (!checked(i2s_channel_init_std_mode(s_tx, &tx), "init TX")) return false;
   i2s_event_callbacks_t callbacks = {};
+  callbacks.on_sent = onTxSent;
   callbacks.on_send_q_ovf = onTxOverflow;
   if (!checked(i2s_channel_register_event_callback(s_tx, &callbacks, nullptr), "TX callback")) return false;
 
@@ -97,8 +114,26 @@ size_t audioRead(int16_t *dst, size_t maxSamples, uint32_t timeoutMs) {
       n * MIC_PDM_WORDS_PER_PCM * sizeof(uint16_t), &bytes, timeoutMs);
   // A timeout can return a valid partial block; keep it rather than dropping time.
   if (e != ESP_OK && e != ESP_ERR_TIMEOUT) return 0;
-  return s_filter.process(s_raw, bytes / sizeof(uint16_t), dst, n);
+  const size_t samples = s_filter.process(s_raw, bytes / sizeof(uint16_t), dst, n);
+  if (s_filter.formatError()) {
+    size_t repeated = 0;
+    for (size_t i = 0; i + 1 < bytes / sizeof(uint16_t); i += 2) repeated += s_raw[i] == s_raw[i + 1];
+    printf("[AUDIO] Unsupported PDM DMA packing: repeated_pairs=%u total_pairs=%u\n",
+           (unsigned)repeated, (unsigned)(bytes / 4));
+    audioStopCapture();
+    return 0;
+  }
+  return samples;
 }
+#ifdef AIF_AUDIO_DIAGNOSTICS
+size_t audioReadRawForDiagnostics(uint16_t *dst, size_t maxWords, uint32_t timeoutMs) {
+  if (!s_capturing || !dst || !maxWords) return 0;
+  const size_t n = maxWords < sizeof(s_raw) / sizeof(s_raw[0]) ? maxWords : sizeof(s_raw) / sizeof(s_raw[0]);
+  size_t bytes = 0;
+  const esp_err_t error = i2s_channel_read(s_rx, dst, n * sizeof(uint16_t), &bytes, timeoutMs);
+  return error == ESP_OK || error == ESP_ERR_TIMEOUT ? bytes / sizeof(uint16_t) : 0;
+}
+#endif
 bool audioStartPlayback() {
   if (!s_ready) return false;
   if (s_playing.load()) return true;
@@ -107,8 +142,14 @@ bool audioStartPlayback() {
   // Overwrite every DMA buffer while TX is stopped, including interrupted audio.
   if (!checked(i2s_channel_preload_data(s_tx, s_dmaSilence, sizeof(s_dmaSilence), &loaded),
                "preload silence") || loaded != sizeof(s_dmaSilence)) return false;
-  if (!checked(i2s_channel_enable(s_tx), "enable TX")) return false;
-  s_txUnderruns.store(0);
+  s_txUnderruns.store(0, std::memory_order_relaxed);
+  s_txDmaSentFrames.store(0, std::memory_order_relaxed);
+  s_txDmaOvfFrames.store(0, std::memory_order_relaxed);
+  s_txActive.store(true, std::memory_order_release);
+  if (!checked(i2s_channel_enable(s_tx), "enable TX")) {
+    s_txActive.store(false, std::memory_order_relaxed);
+    return false;
+  }
   ampSet(true); // NS4168 CTRL=HIGH selects right; both slots carry the same mono PCM.
   appDelay(AMP_WAKE_MS);
   s_playing.store(true);
@@ -125,9 +166,16 @@ void audioCutPlayback() {
   if (!s_playing.exchange(false)) return;
   ampSet(false);
   i2s_channel_disable(s_tx);
+  s_txActive.store(false, std::memory_order_release);
 }
 bool audioIsPlaying() { return s_playing.load(); }
 uint32_t audioTxUnderruns() { return s_txUnderruns.load(); }
+uint32_t audioTxClockedSamples() {
+  const uint32_t sent = s_txDmaSentFrames.load(std::memory_order_acquire);
+  const uint32_t skip = static_cast<uint32_t>(DMA_DESC_NUM * DMA_FRAME_NUM) +
+                        s_txDmaOvfFrames.load(std::memory_order_acquire);
+  return sent > skip ? sent - skip : 0;
+}
 size_t audioWrite(const int16_t *src, size_t samples, uint32_t timeoutMs) {
   if (!s_playing.load() || !src) return 0;
   const uint32_t start = appMillis();

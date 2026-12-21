@@ -7,7 +7,10 @@
 static constexpr int16_t kFir[63] = {
   -26, -11, 27, 27, -25, -51, 13, 83, 20, -113, -82, 125, 174, -94, -283, 0, 385, 174, -438, -430, 392, 756, -186, -1118, -259, 1475, 1093, -1777, -2833, 1979, 10216, 14342, 10216, 1979, -2833, -1777, 1093, 1475, -259, -1118, -186, 756, 392, -430, -438, 174, 385, 0, -283, -94, 174, 125, -82, -113, 20, 83, 13, -51, -25, 27, 27, -11, -26
 };
-static_assert(MIC_PDM_CLK_HZ / MIC_CIC_DECIMATION / 2 == SAMPLE_RATE_HZ);
+static_assert(MIC_PDM_STREAM_HZ / MIC_CIC_DECIMATION / 2 == SAMPLE_RATE_HZ);
+static_assert(MIC_PDM_DMA_COPIES == 2, "This adapter requires repeated 16-bit DMA pairs");
+static constexpr int kCicScale = MIC_CIC_DECIMATION * MIC_CIC_DECIMATION * MIC_CIC_DECIMATION / 32768;
+static_assert(kCicScale > 0);
 static int16_t saturate(int64_t x) {
   return x > INT16_MAX ? INT16_MAX : x < INT16_MIN ? INT16_MIN : static_cast<int16_t>(x);
 }
@@ -17,16 +20,33 @@ void PdmFilter::reset() {
   memset(history_, 0, sizeof(history_));
   bitCount_ = firPosition_ = phase_ = 0;
   dcX_ = dcY_ = 0;
+  dmaWord_ = 0;
+  dmaPending_ = dmaError_ = false;
+  startupPairs_ = 64;
 }
 size_t PdmFilter::process(const uint16_t *words, size_t count, int16_t *pcm, size_t capacity) {
   size_t out = 0;
   // Each group of eight words creates one PCM sample. The caller limits
   // count to capacity*8, so neither input nor output is silently discarded.
-  if (!words || !pcm || count > capacity * MIC_PDM_WORDS_PER_PCM) return 0;
+  if (dmaError_ || !words || !pcm || count > capacity * MIC_PDM_WORDS_PER_PCM) return 0;
   for (size_t w = 0; w < count; ++w) {
+    if (!dmaPending_) {
+      dmaWord_ = words[w];
+      dmaPending_ = true;
+      continue;
+    }
+    dmaPending_ = false;
+    const bool startup = startupPairs_ != 0;
+    if (startupPairs_) --startupPairs_;
+    if (words[w] != dmaWord_) {
+      if (startup) continue; // Discard only the bounded startup garbage, never decode it.
+      // A different DMA layout must not be silently decoded as this profile.
+      dmaError_ = true;
+      return 0;
+    }
     for (int b = 15; b >= 0; --b) {
       // Unsigned modular integration is intentional; signed overflow is undefined.
-      integrator_[0] += (words[w] & (1u << b)) ? 1u : UINT32_MAX;
+      integrator_[0] += (dmaWord_ & (1u << b)) ? 1u : UINT32_MAX;
       integrator_[1] += integrator_[0];
       integrator_[2] += integrator_[1];
       if (++bitCount_ != MIC_CIC_DECIMATION) continue;
@@ -37,10 +57,10 @@ size_t PdmFilter::process(const uint16_t *words, size_t count, int16_t *pcm, siz
         comb_[j] = v;
         v = next;
       }
-      // CIC gain is 64^3. Map density [-1,1] to signed PCM scale.
+      // Map the CIC's R^3 gain to signed PCM full scale.
       int32_t signedValue;
       memcpy(&signedValue, &v, sizeof(v));
-      history_[firPosition_] = signedValue / 8;
+      history_[firPosition_] = signedValue / kCicScale;
       firPosition_ = (firPosition_ + 1) % 63;
       phase_ ^= 1;
       if (phase_) continue;

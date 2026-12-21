@@ -115,11 +115,7 @@ size_t audioRead(int16_t* dst,size_t n,uint32_t) {
 }
 size_t audioWrite(const int16_t*,size_t n,uint32_t) { return n; }
 uint32_t audioTxUnderruns() { return 0; }
-void bubbleStart() {}
-void bubbleStop() {}
-bool bubbleActive() { return false; }
-bool bubbleInGap() { return true; }
-void bubbleFill(int16_t*,size_t) {}
+uint32_t audioTxClockedSamples() { return 0; }
 void ledSet(LedMode) {}
 void ledUpdate() {}
 void ringReset() {}
@@ -270,7 +266,7 @@ int main() {
 
 with tempfile.TemporaryDirectory(prefix='ai-figure-recovery-') as folder:
     root = Path(folder)
-    for name in ('config.h', 'session.h', 'button.h', 'audio_io.h', 'bubble.h',
+    for name in ('config.h', 'session.h', 'button.h', 'audio_io.h',
                  'cue.h', 'led.h', 'net_wifi.h', 'net_ws.h', 'proto.h', 'ring.h',
                  'transport.h', 'device_settings.h', 'power.h', 'session.cpp', 'button.cpp', 'proto.cpp', 'net_ws.cpp'):
         shutil.copyfile(project / name, root / name)

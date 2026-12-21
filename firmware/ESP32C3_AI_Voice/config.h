@@ -1,7 +1,7 @@
 #pragma once
 // Custom board + user-confirmed power revisions, ESP-IDF 6.1.0.
 // GPIO numbers belong here. secrets.h retains WiFi / server / PSK configuration.
-#define FW_VERSION "0.5.17-handoff"
+#define FW_VERSION "0.5.21"
 
 // NS4168 I2S output; microphone uses separate PDM clock/data.
 #define PIN_I2S_BCLK    4
@@ -18,7 +18,8 @@
 
 #define SAMPLE_RATE_HZ       16000
 #define FRAME_SAMPLES        320
-#define NET_CHUNK_SAMPLES    1600
+// Two microphone frames per TLS write, below a TCP MSS with framing.
+#define NET_CHUNK_SAMPLES    (2 * FRAME_SAMPLES)
 #define NET_CHUNK_BYTES      (NET_CHUNK_SAMPLES * 2)
 #define OUTPUT_GAIN_DEFAULT  200  // Q8: 200/256 amplitude; +6 dB vs previous 100, no extra clipping.
 #define DMA_DESC_NUM         4
@@ -27,12 +28,16 @@
 #define AMP_WAKE_MS          10
 #define AMP_TAIL_MS          4
 
-// Raw PDM bit clock 2.048 MHz; CIC /64 -> 32 kHz, FIR /2 -> PCM 16 kHz.
+// C3 / IDF 6.1 raw mono DMA returns each 16-bit word twice on this board.
+// Unpack the repeated word before CIC /32 -> 32 kHz, FIR /2 -> PCM 16 kHz.
+// Eight DMA words still produce one PCM sample, preserving capture cadence.
 // IDF 6.1.0 raw RX driver generates CLK = sample_rate_hz * 2.
 #define MIC_PDM_CLK_HZ       2048000
 #define MIC_PDM_DRIVER_RATE  (MIC_PDM_CLK_HZ / 2)
-#define MIC_CIC_DECIMATION   64
-#define MIC_PDM_WORDS_PER_PCM (MIC_CIC_DECIMATION * 2 / 16)
+#define MIC_PDM_DMA_COPIES   2
+#define MIC_PDM_STREAM_HZ    (MIC_PDM_CLK_HZ / MIC_PDM_DMA_COPIES)
+#define MIC_CIC_DECIMATION   32
+#define MIC_PDM_WORDS_PER_PCM (MIC_CIC_DECIMATION * 2 * MIC_PDM_DMA_COPIES / 16)
 #define MIC_RAW_DMA_WORDS    1024
 #define MIC_RAW_DMA_DESC_NUM 8    // 64 ms at 2.048 MHz, 16 KB DMA
 #define MIC_GAIN_Q8          256  // Unity.
@@ -49,6 +54,9 @@
 
 #define RING_BYTES           16384
 #define PREBUFFER_BYTES      9600
+#define UPLINK_CHUNK_MS      ((NET_CHUNK_SAMPLES * 1000u) / SAMPLE_RATE_HZ)
+#define RING_MS              ((RING_BYTES * 1000u) / (SAMPLE_RATE_HZ * 2u))
+#define PREBUFFER_MS         ((PREBUFFER_BYTES * 1000u) / (SAMPLE_RATE_HZ * 2u))
 #define WIFI_RETRY_MIN_MS    1000
 #define WIFI_RETRY_MAX_MS    30000
 #define WIFI_CONNECT_TIMEOUT_MS 12000
@@ -66,9 +74,9 @@
 #define WS_PONG_TIMEOUT_MS  70000
 #define WS_RETRY_MIN_MS     1000
 #define WS_RETRY_MAX_MS     30000
-#define WS_TEXT_MAX         256
+#define WS_TEXT_MAX         384
 #define WS_SEND_TIMEOUT_MS  300
-#define WS_AUDIO_SEND_TIMEOUT_MS 30
+#define WS_AUDIO_SEND_TIMEOUT_MS 80
 #define WS_UPLINK_DROP_LIMIT 10
 // Local streaming TTS normally starts quickly; retain room for network/model stalls.
 // Keep a bounded wait; transport/protocol and the recording LED workaround stay intact.

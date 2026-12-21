@@ -12,6 +12,9 @@ bool devicePrivateHost(const char *host) {
   return strcmp(canonical,host)==0 && (a==10 || (a==172 && b>=16 && b<=31) || (a==192 && b==168));
 }
 void deviceSettingsBegin() {
+#if SERVER_USE_TLS
+  return;
+#endif
   nvs_handle_t n;
   if(nvs_open("control",NVS_READONLY,&n)!=ESP_OK) return;
   ServerProfile saved={}; size_t len=sizeof(saved);
@@ -22,6 +25,9 @@ void deviceSettingsBegin() {
 const char *deviceServerHost(){ return profile.host; }
 uint16_t deviceServerPort(){ return profile.port; }
 bool deviceSetServer(const char *host,uint16_t port) {
+#if SERVER_USE_TLS
+  return false;
+#endif
   if(!devicePrivateHost(host) || !port) return false;
   ServerProfile candidate={}; strlcpy(candidate.host,host,sizeof(candidate.host)); candidate.port=port;
   nvs_handle_t n;

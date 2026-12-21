@@ -53,14 +53,17 @@ static std::vector<uint16_t> pdm(double frequency, double amplitude, double bias
   std::vector<uint16_t> words(samples * MIC_PDM_WORDS_PER_PCM, 0);
   double error = 0;
   size_t bit = 0;
-  for (auto &word : words) {
+  static_assert(MIC_PDM_DMA_COPIES == 2);
+  for (size_t w = 0; w < words.size(); w += MIC_PDM_DMA_COPIES) {
+    auto &word = words[w];
     for (int b = 15; b >= 0; --b, ++bit) {
-      double target = bias + amplitude * std::sin(6.283185307179586 * frequency * bit / MIC_PDM_CLK_HZ);
+      double target = bias + amplitude * std::sin(6.283185307179586 * frequency * bit / MIC_PDM_STREAM_HZ);
       error += target;
       bool one = error >= 0;
       error -= one ? 1 : -1;
       if (one) word |= static_cast<uint16_t>(1u << b);
     }
+    words[w + 1] = word;
   }
   return words;
 }
@@ -100,6 +103,21 @@ static void testPdm() {
   assert(reject < pass / 30); // >29.5 dB rejection before aliasing to 6 kHz.
   assert(rms(decode(pdm(0, 0), false)) < 2);
   assert(rms(decode(pdm(0, 0, 0.25), false)) < 10); // DC blocker settles.
+  // Reject an unexpected DMA format rather than reporting plausible PCM noise.
+  auto malformed = words;
+  malformed[129] ^= 1; // Beyond the bounded 64-pair startup window.
+  PdmFilter guard;
+  int16_t output[32] = {};
+  assert(guard.process(malformed.data(), 256, output, 32) == 0 && guard.formatError());
+  assert(guard.process(words.data(), 8, output, 2) == 0); // Sticky until capture reset.
+  guard.reset();
+  assert(!guard.formatError() && guard.process(words.data(), 8, output, 2) == 1);
+  guard.reset();
+  malformed = words;
+  malformed[1] ^= 1;
+  assert(guard.process(malformed.data(), 256, output, 32) == 31);
+  assert(!guard.formatError()); // A startup glitch is discarded, not silently decoded.
+  static_assert(MIC_PDM_WORDS_PER_PCM == 8); // 8 DMA words per PCM sample.
   std::printf("PDM: 1kHz RMS=%.1f, 10kHz alias RMS=%.1f; chunk continuity passed\n", pass, reject);
 }
 int main() {
