@@ -25,3 +25,14 @@ psk.secrets
 
 # 部署用 SSH 私钥
 assets/ssh/
+
+# Optional private BLE gateway bootstrap, never publish
+ble_gateway_private.h
+
+# ESP-IDF local outputs
+build-idf61/
+managed_components/
+sdkconfig
+sdkconfig.old
+*.map
+*.log
